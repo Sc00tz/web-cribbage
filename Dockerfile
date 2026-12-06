@@ -1,4 +1,4 @@
-FROM node:22-alpine
+FROM node:25-alpine
 
 # The app has no dependencies, so the package managers are dead weight (and the source of most
 # scanner findings in Node images). Remove them.

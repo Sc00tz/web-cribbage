@@ -1,0 +1,23 @@
+# Runs the published image from GitHub Container Registry.
+# Update with: docker compose pull && docker compose up -d
+services:
+  cribbage:
+    image: ghcr.io/sc00tz/web-cribbage:latest
+    container_name: cribbage
+    restart: unless-stopped
+    ports:
+      - "${CRIBBAGE_PORT:-8121}:8080"
+    volumes:
+      - ./data:/data # saved games; must be writable by uid 1000 (sudo chown -R 1000:1000 ./data)
+    # environment:
+    #   TRUST_PROXY: "true" # set this if a reverse proxy sits in front (rate limits then use the real client IP)
+    # Hardening: the app only ever writes to /data.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 100
+    mem_limit: 256m

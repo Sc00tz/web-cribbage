@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 100 140">
+  <defs><g id="q">
+    <path d="M50 21 C39 21 30 28 30 38 C30 47 38 51 43 47.5 C47 44.5 45 39.5 41 40.5" fill="none" stroke="#f2e4bf" stroke-width="2.6" stroke-linecap="round"/>
+    <path d="M50 63 C42 63 34 59 28.5 52.5 C23 46 16.5 47.5 16.5 53.5 C16.5 58.5 21.5 60 23.5 56.5" fill="none" stroke="#f2e4bf" stroke-width="2.4" stroke-linecap="round"/>
+    <path d="M13 13.5 C21 13.5 26 19 24.5 25.5 C23 31 16.5 30.5 17.5 26" fill="none" stroke="#f2e4bf" stroke-width="2" stroke-linecap="round"/>
+    <path d="M34 22 C29 16 21 13.5 15 17 C21 20 27 22.5 34 22 Z" fill="#f2e4bf"/>
+    <path d="M12.5 36 C18.5 40 20.5 48 17 56 C12.5 50.5 10.5 43 12.5 36 Z" fill="#f2e4bf"/>
+    <path d="M27 64.5 C32 60.5 38 61 42.5 64.5 C38 66.5 32 67 27 64.5 Z" fill="#f2e4bf"/>
+    <path d="M38 30 C34 33 33 36 35 40" fill="none" stroke="#f2e4bf" stroke-width="1.4" stroke-linecap="round"/>
+    <circle cx="41" cy="31" r="1.6" fill="#f2e4bf"/>
+    <circle cx="22" cy="40" r="1.4" fill="#f2e4bf"/>
+    <circle cx="13" cy="66" r="1.8" fill="#f2e4bf"/>
+    <circle cx="29" cy="12.5" r="1.2" fill="#f2e4bf"/>
+  </g><path id="pt" d="M50 70 C45.5 64 45.5 57.5 50 52.5 C54.5 57.5 54.5 64 50 70 Z" fill="#f2e4bf"/></defs>
+  <rect width="100" height="140" rx="9" fill="#f7efd9"/>
+  <rect x="6" y="6" width="88" height="128" rx="4.5" fill="#2f5a8a"/>
+  <rect x="8.6" y="8.6" width="82.8" height="122.8" rx="3" fill="none" stroke="#f2e4bf" stroke-width=".9"/>
+  <use xlink:href="#q"/><use xlink:href="#q" transform="matrix(-1 0 0 1 100 0)"/><use xlink:href="#q" transform="matrix(1 0 0 -1 0 140)"/><use xlink:href="#q" transform="matrix(-1 0 0 -1 100 140)"/>
+  <path d="M50 12 C46.5 18 46.5 24 50 30 C53.5 24 53.5 18 50 12 Z M50 128 C46.5 122 46.5 116 50 110 C53.5 116 53.5 122 50 128 Z" fill="#f2e4bf"/>
+  <path d="M50 38 C47 43 47 48 50 52 C53 48 53 43 50 38 Z M50 102 C47 97 47 92 50 88 C53 92 53 97 50 102 Z" fill="#f2e4bf"/>
+  <use xlink:href="#pt" transform="rotate(45 50 70)"/><use xlink:href="#pt" transform="rotate(135 50 70)"/><use xlink:href="#pt" transform="rotate(225 50 70)"/><use xlink:href="#pt" transform="rotate(315 50 70)"/><use xlink:href="#pt" transform="rotate(0 50 70)"/><use xlink:href="#pt" transform="rotate(90 50 70)"/><use xlink:href="#pt" transform="rotate(180 50 70)"/><use xlink:href="#pt" transform="rotate(270 50 70)"/>
+  <circle cx="50" cy="70" r="4.2" fill="#2f5a8a" stroke="#f2e4bf" stroke-width="1.4"/>
+  <circle cx="50" cy="70" r="1.5" fill="#f2e4bf"/></svg>

@@ -1,0 +1,20 @@
+# Builds the image from this folder instead of pulling it, for trying out changes locally.
+# Use with: docker compose -f docker-compose.dev.yml up -d --build
+services:
+  cribbage:
+    build: .
+    image: cribbage-phone:dev
+    pull_policy: build
+    container_name: cribbage
+    restart: unless-stopped
+    ports:
+      - "${CRIBBAGE_PORT:-8121}:8080"
+    volumes:
+      - ./data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

@@ -1,0 +1,14 @@
+{
+  "name": "cribbage-phone",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Two-player online cribbage PWA with resumable games",
+  "type": "module",
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node --test test/*.test.js",
+    "icons": "node scripts/make-icons.js",
+    "backs": "node scripts/make-backs.js"
+  },
+  "engines": { "node": ">=20" }
+}

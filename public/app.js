@@ -29,52 +29,457 @@ function cardHTML(c, cls = '', attrs = '') {
 const backHTML = (cls = '', attrs = '') => `<div class="card back ${cls}" ${attrs}></div>`;
 
 // ---------- storage ----------
+// The account lives on the server (a cookie). The browser only keeps a copy of your look
+// settings, so the right felt and cards show before the server answers.
 const LS = {
-  games() {
+  get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  /** Seats saved by this browser before accounts existed, waiting to be claimed. */
+  legacyGames() {
     try { return JSON.parse(localStorage.getItem('crib.games')) || {}; } catch { return {}; }
   },
-  addGame(id, token, seat) {
-    const g = this.games();
-    g[id] = { token, seat, added: Date.now() };
-    localStorage.setItem('crib.games', JSON.stringify(g));
+  dropLegacy(ids) {
+    const g = this.legacyGames();
+    for (const id of ids) delete g[id];
+    if (Object.keys(g).length) localStorage.setItem('crib.games', JSON.stringify(g));
+    else localStorage.removeItem('crib.games');
   },
-  removeGame(id) {
-    const g = this.games();
-    delete g[id];
-    localStorage.setItem('crib.games', JSON.stringify(g));
-  },
-  get name() { return localStorage.getItem('crib.name') || ''; },
-  set name(v) { localStorage.setItem('crib.name', v); },
-  get back() { return localStorage.getItem('crib.back') || 'damask-blue'; },
-  set back(v) { localStorage.setItem('crib.back', v); },
   shown(id) { return Number(localStorage.getItem(`crib.shown.${id}`)) || 0; },
   setShown(id, n) { localStorage.setItem(`crib.shown.${id}`, n); },
 };
 
 // ---------- API ----------
-async function req(method, url, body, token) {
+async function req(method, url, body) {
   const r = await fetch(url, {
     method,
-    headers: { 'content-type': 'application/json', ...(token ? { 'x-token': token } : {}) },
+    headers: body ? { 'content-type': 'application/json' } : {},
     body: body ? JSON.stringify(body) : undefined,
     cache: 'no-store',
+    credentials: 'same-origin',
   });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(j.error || `Error ${r.status}`), { status: r.status });
+  if (!r.ok) {
+    if (r.status === 401 && ME && !url.startsWith('/api/auth/')) { ME = null; route(); } // signed out elsewhere
+    throw Object.assign(new Error(j.error || `Error ${r.status}`), { status: r.status, body: j });
+  }
   return j;
 }
+
+// ---------- session ----------
+let ME = null; // { user, vapid, statuses }
+const PREFS0 = { back: 'damask-blue', big: false, sound: true, felt: 'green' };
+const prefs = () => ({ ...PREFS0, ...LS.get('crib.prefs', {}), ...(ME?.user.prefs || {}) });
+
+function applyPrefs() {
+  const p = prefs();
+  LS.set('crib.prefs', p);
+  applyBack(p.back);
+  document.documentElement.dataset.big = p.big ? '1' : '';
+  document.documentElement.dataset.felt = p.felt;
+}
+async function savePrefs(patch) {
+  ME.user.prefs = { ...ME.user.prefs, ...patch };
+  applyPrefs();
+  try { ({ user: ME.user } = await req('POST', '/api/me', { prefs: patch })); } catch (e) { toastError(e.message); }
+}
+
+async function loadMe() {
+  try {
+    ME = await req('GET', '/api/me');
+    applyPrefs();
+    return { ok: true };
+  } catch (e) {
+    ME = null;
+    authInfo = { setup: !!e.body?.setup, signupOpen: !!e.body?.signupOpen, offline: !e.status };
+    return { ok: false, ...authInfo };
+  }
+}
+
+/** Games this browser joined before accounts existed: add them to the account. */
+async function claimLegacy() {
+  const saved = LS.legacyGames();
+  const ids = Object.keys(saved);
+  if (!ids.length) return;
+  try {
+    const { claimed } = await req('POST', '/api/claim', { games: ids.map((id) => ({ id, token: saved[id].token })) });
+    LS.dropLegacy(ids); // claimed, or not ours to claim (already taken by an account)
+    if (claimed.length) toast(`<span>Added ${claimed.length} saved game${claimed.length > 1 ? 's' : ''} to your account</span>`);
+  } catch {}
+}
+
+const ago = (t) => {
+  const s = Math.max(0, (Date.now() - t) / 1000);
+  if (s < 90) return 'just now';
+  if (s < 3600) return `${Math.round(s / 60)}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  return `${Math.round(s / 86400)}d ago`;
+};
+const since = (t) => ago(t).replace(' ago', '').replace('just now', 'now');
+const LEVELS = { easy: 'Easy', normal: 'Normal', hard: 'Hard' };
 
 // ---------- routing ----------
 function nav(path, replace = false) {
   history[replace ? 'replaceState' : 'pushState'](null, '', path);
   route();
 }
+let authInfo = {};
 function route() {
-  const m = location.pathname.match(/^\/g\/([A-Za-z0-9]{6})\/?$/);
-  if (m) openGame(m[1].toUpperCase());
-  else renderHome();
+  const g = location.pathname.match(/^\/g\/([A-Za-z0-9]{6})\/?$/);
+  const inv = location.pathname.match(/^\/i\/([A-Za-z0-9]{8})\/?$/);
+  if (!ME) return renderAuth({ game: g?.[1].toUpperCase(), invite: inv?.[1].toUpperCase() });
+  if (g) return openGame(g[1].toUpperCase());
+  if (inv) { history.replaceState(null, '', '/'); toast("<span>You're already signed in</span>"); }
+  renderHome();
 }
 addEventListener('popstate', route);
+
+// ---------- sounds (made on the fly, no audio files) ----------
+const sfx = (() => {
+  let ctx;
+  const on = () => prefs().sound && ctx && ctx.state === 'running';
+  function tone(freq, dur, { type = 'sine', gain = 0.12, when = 0, to } = {}) {
+    const t = ctx.currentTime + when;
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(freq, t);
+    if (to) o.frequency.exponentialRampToValueAtTime(to, t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(gain, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g).connect(ctx.destination);
+    o.start(t);
+    o.stop(t + dur + 0.02);
+  }
+  function snap(gain = 0.5) {
+    const len = Math.floor(ctx.sampleRate * 0.06);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len) ** 3;
+    const src = ctx.createBufferSource();
+    const f = ctx.createBiquadFilter();
+    const g = ctx.createGain();
+    f.type = 'bandpass'; f.frequency.value = 1800; f.Q.value = 0.8;
+    g.gain.value = gain;
+    src.buffer = buf;
+    src.connect(f).connect(g).connect(ctx.destination);
+    src.start();
+  }
+  // Browsers only allow sound after the first tap.
+  const unlock = () => {
+    try {
+      ctx ??= new (window.AudioContext || window.webkitAudioContext)();
+      if (ctx.state === 'suspended') ctx.resume();
+    } catch {}
+  };
+  addEventListener('pointerdown', unlock, { passive: true });
+  return {
+    card: () => on() && snap(),
+    peg: () => on() && (tone(1500, 0.05, { type: 'triangle', gain: 0.08 }), tone(1100, 0.07, { type: 'triangle', gain: 0.06, when: 0.06 })),
+    turn: () => on() && (tone(660, 0.14, { gain: 0.07 }), tone(990, 0.22, { gain: 0.07, when: 0.12 })),
+    win: () => on() && [523, 659, 784, 1047].forEach((f, i) => tone(f, 0.28, { gain: 0.08, when: i * 0.13, type: 'triangle' })),
+    lose: () => on() && tone(392, 0.5, { gain: 0.07, to: 262 }),
+  };
+})();
+
+// ---------- push notifications ----------
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const isIOS = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+function keyBytes(b64) {
+  const s = atob(b64.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (b64.length % 4)) % 4));
+  return Uint8Array.from(s, (c) => c.charCodeAt(0));
+}
+async function currentSub() {
+  if (!pushSupported()) return null;
+  const reg = await navigator.serviceWorker.ready;
+  return reg.pushManager.getSubscription();
+}
+async function enablePush() {
+  if (Notification.permission === 'denied') throw new Error('Notifications are blocked for this site. Allow them in your browser or phone settings, then try again.');
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') throw new Error('Notifications were not allowed');
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  // A subscription made for a different server key won't work: replace it.
+  if (sub && sub.options?.applicationServerKey) {
+    const k = new Uint8Array(sub.options.applicationServerKey);
+    const want = keyBytes(ME.vapid);
+    if (k.length !== want.length || k.some((b, i) => b !== want[i])) { await sub.unsubscribe(); sub = null; }
+  }
+  sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(ME.vapid) });
+  await req('POST', '/api/push/subscribe', { subscription: sub.toJSON() });
+}
+async function disablePush() {
+  const sub = await currentSub();
+  if (sub) {
+    await req('POST', '/api/push/unsubscribe', { endpoint: sub.endpoint }).catch(() => {});
+    await sub.unsubscribe();
+  }
+}
+/** Keeps the server's copy of this device's subscription fresh (browsers rotate them). */
+async function refreshPush() {
+  try {
+    if (pushSupported() && Notification.permission === 'granted' && (await currentSub())) await enablePush();
+  } catch {}
+}
+function setBadge(n) {
+  try { if (n) navigator.setAppBadge?.(n); else navigator.clearAppBadge?.(); } catch {}
+}
+
+// ---------- sign in / create account ----------
+async function renderAuth({ game, invite } = {}) {
+  closeGame();
+  const info = authInfo;
+  if (info.offline) {
+    app.innerHTML = `<div class="home"><div class="brand"><div class="logo">${miniBoardSVG()}</div><h1>Cribbage</h1></div><section class="panel center"><p>Can't reach the server right now.</p><button class="btn primary wide" id="retry">Try again</button></section></div>`;
+    $('#retry').onclick = async () => { if ((await loadMe()).ok) await claimLegacy(); route(); };
+    return;
+  }
+  let host = null;
+  let inviter = null;
+  if (game) {
+    try {
+      const g = await req('GET', `/api/games/${game}`);
+      if (g.open) host = g.host;
+    } catch {}
+  }
+  if (invite) {
+    try { const r = await req('GET', `/api/invites/${invite}`); inviter = r.valid ? r.by : false; } catch { inviter = false; }
+  }
+  const canSignup = info.setup || info.signupOpen || host || inviter;
+  const lead = info.setup
+    ? "Welcome! Make the first account. After that, you'll invite whoever you play with."
+    : host ? `<strong>${esc(host)}</strong> invited you to a game. Sign in, or make an account to join.`
+    : inviter ? `<strong>${esc(inviter)}</strong> invited you to play cribbage. Make an account to get started.`
+    : inviter === false ? 'That invite has expired or was already used. Ask for a new one, or sign in.'
+    : game ? 'Sign in to open this game.'
+    : 'Sign in to play.';
+  app.innerHTML = `
+  <div class="home auth">
+    <div class="brand"><div class="logo">${miniBoardSVG()}</div><h1>Cribbage</h1></div>
+    <p class="lead center">${lead}</p>
+    <section class="panel">
+      <nav class="tabs seg" id="authTabs">
+        ${info.setup ? '' : '<button data-mode="login">Sign in</button>'}
+        ${canSignup || !info.setup ? '<button data-mode="signup">New account</button>' : ''}
+        ${info.setup ? '' : '<button data-mode="code">Use a code</button>'}
+      </nav>
+      <form id="authForm" autocomplete="on"></form>
+    </section>
+  </div>`;
+  const form = $('#authForm');
+  const mode0 = info.setup || ((host || inviter) && !LS.get('crib.hadAccount', false)) ? 'signup' : 'login';
+  const show = (mode) => {
+    for (const b of app.querySelectorAll('#authTabs [data-mode]')) b.classList.toggle('on', b.dataset.mode === mode);
+    form.dataset.mode = mode;
+    if (mode === 'login') form.innerHTML = `
+      <label class="field"><span>Username</span><input name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
+      <label class="field"><span>Password</span><input name="password" type="password" autocomplete="current-password" required></label>
+      <button class="btn primary wide">Sign in</button>`;
+    if (mode === 'signup') form.innerHTML = `
+      ${canSignup ? '' : '<p class="muted small">You need an invite to make an account here. Ask someone who plays for a link, or enter their invite code.</p><label class="field"><span>Invite code</span><input name="invite" autocapitalize="characters" autocomplete="off" spellcheck="false" maxlength="8"></label>'}
+      <label class="field"><span>Your name (what your opponent sees)</span><input name="name" maxlength="20" autocomplete="nickname" value="${esc(localStorage.getItem('crib.name') || '')}" required></label>
+      <label class="field"><span>Username (for signing in)</span><input name="username" maxlength="24" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
+      <label class="field"><span>Password (6+ characters)</span><input name="password" type="password" minlength="6" autocomplete="new-password" required></label>
+      <button class="btn primary wide">Create account</button>`;
+    if (mode === 'code') form.innerHTML = `
+      <p class="muted small">Already signed in on another phone or computer? There, open <b>☰ → Settings → Sign in another device</b> and enter the 6-digit code here.</p>
+      <label class="field"><span>Code</span><input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" class="code-in" required></label>
+      <button class="btn primary wide">Sign in</button>`;
+    form.querySelector('input')?.focus({ preventScroll: true });
+  };
+  $('#authTabs').onclick = (e) => { const b = e.target.closest('[data-mode]'); if (b) { e.preventDefault(); show(b.dataset.mode); } };
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const data = Object.fromEntries(new FormData(form));
+    const btn = form.querySelector('button');
+    btn.disabled = true;
+    try {
+      let r;
+      if (form.dataset.mode === 'login') r = await req('POST', '/api/auth/login', data);
+      if (form.dataset.mode === 'signup') r = await req('POST', '/api/auth/signup', { ...data, invite: data.invite || invite || game });
+      if (form.dataset.mode === 'code') r = await req('POST', '/api/auth/link/redeem', data);
+      LS.set('crib.hadAccount', true);
+      await loadMe();
+      await claimLegacy();
+      refreshPush();
+      if (invite) history.replaceState(null, '', '/');
+      route();
+    } catch (err) {
+      toastError(err.message);
+      btn.disabled = false;
+    }
+  };
+  show(mode0);
+}
+
+// ---------- home ----------
+let homeToken = 0;
+let homeTimer = null;
+async function renderHome() {
+  closeGame();
+  const tok = ++homeToken;
+  document.title = 'Cribbage';
+  const u = ME.user;
+  app.innerHTML = `
+  <div class="home">
+    <header class="hbar">
+      <button class="who" id="statusBtn">
+        <span class="avatar me-av">${esc((u.name[0] || '?').toUpperCase())}</span>
+        <span class="who-t"><b>${esc(u.name)}</b><small>${u.status ? `${u.status.emoji} ${esc(u.status.text)}` : 'Available'}</small></span>
+      </button>
+      <button class="icon" id="menuBtn" aria-label="Stats, rules and settings">☰</button>
+    </header>
+    <div class="home-cols">
+      <div class="col">
+        <section class="games" id="games"><h2>Your games</h2><div class="glist"><div class="gitem skeleton"></div></div></section>
+      </div>
+      <div class="col">
+        <div class="brand"><div class="logo">${miniBoardSVG()}</div><h1>Cribbage</h1><p class="tag">Fifteen two, fifteen four, and a pair is six.</p></div>
+        <section class="panel newgame">
+          <h2>New game</h2>
+          <div id="players" class="players-list"></div>
+          <div class="cpu-row">
+            <span>🤖 Play the computer</span>
+            <div class="seg-btns">${Object.entries(LEVELS).map(([k, l]) => `<button class="btn sm" data-cpu="${k}">${l}</button>`).join('')}</div>
+          </div>
+          <button class="btn wide" id="inviteGame">🔗 Invite someone with a link</button>
+        </section>
+        <div class="home-links">
+          <button class="btn" data-menu="stats">📊 Stats</button>
+          <button class="btn" data-menu="scoring">📖 Scoring</button>
+          <button class="btn" data-menu="settings">⚙︎ Settings</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+  $('#menuBtn').onclick = () => openMenu('stats');
+  for (const b of app.querySelectorAll('[data-menu]')) b.onclick = () => openMenu(b.dataset.menu);
+  $('#statusBtn').onclick = (e) => statusPicker(e.currentTarget);
+  const create = async (body, btn) => {
+    if (btn) btn.disabled = true;
+    try {
+      const r = await req('POST', '/api/games', body);
+      nav(`/g/${r.id}`);
+    } catch (err) { toastError(err.message); if (btn) btn.disabled = false; }
+  };
+  $('#inviteGame').onclick = (e) => create({}, e.currentTarget);
+  for (const b of app.querySelectorAll('[data-cpu]')) b.onclick = () => create({ cpu: b.dataset.cpu }, b);
+
+  req('GET', '/api/players').then(({ players }) => {
+    if (tok !== homeToken) return;
+    $('#players').innerHTML = players.map((p) => `<button class="btn primary wide" data-opp="${esc(p.id)}">Play ${esc(p.name)}</button>`).join('');
+    $('#players').onclick = (e) => { const b = e.target.closest('[data-opp]'); if (b) create({ opponent: b.dataset.opp }, b); };
+  }).catch(() => {});
+
+  const list = $('#games');
+  const load = async () => {
+    try {
+      const { games, badge } = await req('GET', '/api/games');
+      if (tok !== homeToken) return;
+      setBadge(badge);
+      games.sort((a, b) => (b.yourMove - a.yourMove) || ((a.phase === 'gameover') - (b.phase === 'gameover')) || ((b.updated || 0) - (a.updated || 0)));
+      list.innerHTML = `<h2>Your games</h2><div class="glist">${games.length ? games.map(gameItemHTML).join('') : '<p class="muted empty-note">No games yet. Start one →</p>'}</div>`;
+    } catch {
+      if (tok === homeToken) list.innerHTML = '<h2>Your games</h2><p class="muted">Couldn\'t reach the server.</p>';
+    }
+  };
+  list.onclick = async (e) => {
+    const rm = e.target.closest('[data-remove]');
+    if (rm) {
+      e.stopPropagation();
+      const msg = { waiting: 'Cancel this invite?', cpu: 'Delete this game against the computer?', gameover: 'Remove this finished game from your list?' }[rm.dataset.kind];
+      if (!confirm(msg)) return;
+      try { await req('POST', `/api/games/${rm.dataset.remove}/remove`, {}); load(); } catch (err) { toastError(err.message); }
+      return;
+    }
+    const it = e.target.closest('[data-open]');
+    if (it) nav(`/g/${it.dataset.open}`);
+  };
+  await load();
+  clearInterval(homeTimer);
+  homeTimer = setInterval(() => { if (tok === homeToken && document.visibilityState === 'visible') load(); else if (tok !== homeToken) clearInterval(homeTimer); }, 20000);
+}
+
+function gameItemHTML(s) {
+  let status;
+  if (s.phase === 'waiting') status = '<span class="badge">Waiting for someone to join</span>';
+  else if (s.phase === 'gameover') status = `<span class="badge ${s.won ? 'good' : ''}">${s.won ? 'You won' : 'You lost'}</span>`;
+  else if (s.yourMove) status = '<span class="badge hot">Your move</span>';
+  else status = `<span class="badge">${s.cpu ? 'Computer\'s move' : 'Their move'}</span>`;
+  const away = s.oppStatus ? `<span class="badge away">${s.oppStatus.emoji} ${esc(s.oppStatus.text)}</span>` : '';
+  const record = s.wins[0] + s.wins[1] ? `<small>Match ${s.wins[0]}–${s.wins[1]}</small>` : '';
+  const kind = s.phase === 'waiting' ? 'waiting' : s.cpu ? 'cpu' : s.phase === 'gameover' ? 'gameover' : '';
+  const removable = kind && (kind !== 'waiting' || s.host);
+  const title = s.cpu ? `vs Computer <span class="lvl">${LEVELS[s.cpu]}</span>` : s.opponent ? `vs ${esc(s.opponent)}${s.oppOnline ? '<span class="dot on"></span>' : ''}` : 'Open invite';
+  return `<div class="gitem ${s.yourMove ? 'yours' : ''}" data-open="${esc(s.id)}">
+    <div class="gmain"><b>${title}</b><div class="gbadges">${status}${away}</div>${record}</div>
+    ${s.phase !== 'waiting' ? `<div class="gscore"><span class="me">${s.myScore}</span><span class="sep">–</span><span class="op">${s.oppScore}</span></div>` : ''}
+    ${removable ? `<button class="x" data-remove="${esc(s.id)}" data-kind="${kind}" aria-label="Remove">✕</button>` : '<span class="x-gap"></span>'}
+  </div>`;
+}
+
+// ---------- away status ----------
+function statusPicker(anchor) {
+  $('.pop')?.remove();
+  const cur = ME.user.status?.key;
+  const pop = document.createElement('div');
+  pop.className = 'pop';
+  pop.innerHTML = `<p class="muted small">Let your opponent know where you are. It clears when you next play.</p>
+    ${Object.entries(ME.statuses).map(([k, s]) => `<button class="pop-opt${cur === k ? ' on' : ''}" data-status="${k}">${s.emoji} ${esc(s.text)}</button>`).join('')}
+    <button class="pop-opt${cur ? '' : ' on'}" data-status="">🟢 I'm available</button>`;
+  document.body.append(pop);
+  const r = anchor.getBoundingClientRect();
+  pop.style.top = `${Math.min(r.bottom + 6, innerHeight - pop.offsetHeight - 8)}px`;
+  pop.style.left = `${Math.max(8, Math.min(r.left, innerWidth - pop.offsetWidth - 8))}px`;
+  const close = (e) => { if (!pop.contains(e.target)) { pop.remove(); removeEventListener('pointerdown', close, true); } };
+  setTimeout(() => addEventListener('pointerdown', close, true));
+  pop.onclick = async (e) => {
+    const b = e.target.closest('[data-status]');
+    if (!b) return;
+    pop.remove();
+    removeEventListener('pointerdown', close, true);
+    await setStatus(b.dataset.status || null);
+  };
+}
+async function setStatus(key) {
+  try {
+    ({ user: ME.user } = await req('POST', '/api/me', { status: key }));
+    toast(`<span>${key ? `${ME.statuses[key].emoji} ${esc(ME.statuses[key].text)}` : "🟢 You're available"}</span>`);
+    if (!G) renderHome();
+  } catch (e) { toastError(e.message); }
+}
+
+// ---------- join (an invite link while signed in) ----------
+async function renderJoin(id) {
+  closeGame();
+  app.innerHTML = `<div class="home"><div class="brand"><div class="logo">${miniBoardSVG()}</div><h1>Cribbage</h1></div><section class="panel" id="joinPanel"><p class="muted">Loading…</p></section></div>`;
+  const panel = $('#joinPanel');
+  let info;
+  try { info = await req('GET', `/api/games/${id}`); } catch (e) {
+    panel.innerHTML = `<p>${e.status === 404 ? 'That game doesn\'t exist.' : esc(e.message)}</p><button class="btn wide" id="back">Back</button>`;
+    $('#back').onclick = () => nav('/', true);
+    return;
+  }
+  if (!info.open) {
+    panel.innerHTML = `<p>This game already has two players.</p><button class="btn wide" id="back">Back</button>`;
+    $('#back').onclick = () => nav('/', true);
+    return;
+  }
+  panel.innerHTML = `
+    <p class="invite-line"><strong>${esc(info.host)}</strong> invited you to a game.</p>
+    <button class="btn primary wide" id="join">Join as ${esc(ME.user.name)}</button>
+    <button class="btn wide" id="back" style="margin-top:8px">Not now</button>`;
+  $('#back').onclick = () => nav('/', true);
+  $('#join').onclick = async (e) => {
+    e.target.disabled = true;
+    try {
+      await req('POST', `/api/games/${id}/join`, {});
+      openGame(id);
+    } catch (err) { toastError(err.message); e.target.disabled = false; }
+  };
+}
 
 // ---------- toasts ----------
 function toast(html, cls = '') {
@@ -96,131 +501,6 @@ function who(v, seat) {
 function eventHTML(v, e) {
   const name = who(v, e.seat);
   return `${e.points ? `<b class="pts">+${e.points}</b>` : ''}${name ? `<strong>${name}</strong> ` : ''}<span>${esc(e.text)}</span>`;
-}
-
-// ---------- home ----------
-let homeToken = 0;
-async function renderHome() {
-  closeGame();
-  const tok = ++homeToken;
-  document.title = 'Cribbage';
-  app.innerHTML = `
-  <div class="home">
-    <div class="brand">
-      <div class="logo">${miniBoardSVG()}</div>
-      <h1>Cribbage</h1>
-      <p class="tag">Fifteen two, fifteen four, and a pair is six.</p>
-    </div>
-    <section class="games" id="games"></section>
-    <section class="panel">
-      <label class="field"><span>Your name</span><input id="name" maxlength="20" autocomplete="nickname" placeholder="e.g. Travis" value="${esc(LS.name)}"></label>
-      <button class="btn primary wide" id="newGame">Start a new game</button>
-      <div class="join-row">
-        <input id="code" maxlength="6" placeholder="Game code" autocapitalize="characters" autocomplete="off" spellcheck="false">
-        <button class="btn" id="joinCode">Join</button>
-      </div>
-    </section>
-    <div class="home-links">
-      <button class="btn" id="guideBtn">📖 Scoring guide</button>
-      <button class="btn" id="backsBtn">🂠 Card backs</button>
-    </div>
-  </div>`;
-  $('#guideBtn').onclick = () => openMenu('scoring', ['scoring', 'backs']);
-  $('#backsBtn').onclick = () => openMenu('backs', ['scoring', 'backs']);
-
-  const nameIn = $('#name');
-  nameIn.addEventListener('input', () => (LS.name = nameIn.value.trim()));
-  $('#newGame').onclick = async (e) => {
-    const name = nameIn.value.trim();
-    if (!name) { nameIn.focus(); return toastError('Enter your name first'); }
-    e.target.disabled = true;
-    try {
-      const r = await req('POST', '/api/games', { name });
-      LS.addGame(r.id, r.token, r.seat);
-      nav(`/g/${r.id}`);
-    } catch (err) { toastError(err.message); e.target.disabled = false; }
-  };
-  $('#joinCode').onclick = () => {
-    const code = $('#code').value.trim().toUpperCase();
-    if (/^[A-Z0-9]{6}$/.test(code)) nav(`/g/${code}`);
-    else toastError('Game codes are 6 characters');
-  };
-
-  const saved = LS.games();
-  const ids = Object.keys(saved);
-  const list = $('#games');
-  if (!ids.length) return;
-  list.innerHTML = '<h2>Your games</h2><div class="glist"><div class="gitem skeleton"></div></div>';
-  try {
-    const { games } = await req('POST', '/api/summary', { games: ids.map((id) => ({ id, token: saved[id].token })) });
-    if (tok !== homeToken) return;
-    games.sort((a, b) => (b.yourMove - a.yourMove) || ((b.updated || 0) - (a.updated || 0)));
-    list.innerHTML = `<h2>Your games</h2><div class="glist">${games.map(gameItemHTML).join('')}</div>`;
-    list.onclick = (e) => {
-      const rm = e.target.closest('[data-remove]');
-      if (rm) {
-        e.stopPropagation();
-        if (confirm('Remove this game from this phone? (The game itself is not deleted.)')) {
-          LS.removeGame(rm.dataset.remove);
-          renderHome();
-        }
-        return;
-      }
-      const it = e.target.closest('[data-open]');
-      if (it) nav(`/g/${it.dataset.open}`);
-    };
-  } catch {
-    if (tok === homeToken) list.innerHTML = '<h2>Your games</h2><p class="muted">Couldn\'t reach the server.</p>';
-  }
-}
-
-function gameItemHTML(s) {
-  if (s.missing)
-    return `<div class="gitem missing"><div class="gmain"><b>${esc(s.id)}</b><small>Game not found</small></div><button class="x" data-remove="${esc(s.id)}" aria-label="Remove">✕</button></div>`;
-  let status;
-  if (s.phase === 'waiting') status = '<span class="badge">Waiting for opponent</span>';
-  else if (s.phase === 'gameover') status = `<span class="badge ${s.won ? 'good' : ''}">${s.won ? 'You won' : 'You lost'}</span>`;
-  else if (s.yourMove) status = '<span class="badge hot">Your move</span>';
-  else status = '<span class="badge">Their move</span>';
-  const record = s.wins[0] + s.wins[1] ? `<small>Match ${s.wins[0]}–${s.wins[1]}</small>` : '';
-  return `<div class="gitem ${s.yourMove ? 'yours' : ''}" data-open="${esc(s.id)}">
-    <div class="gmain"><b>${s.opponent ? `vs ${esc(s.opponent)}` : 'New game'}</b>${status}${record}</div>
-    ${s.phase !== 'waiting' ? `<div class="gscore"><span class="me">${s.myScore}</span><span class="sep">–</span><span class="op">${s.oppScore}</span></div>` : ''}
-    <button class="x" data-remove="${esc(s.id)}" aria-label="Remove">✕</button>
-  </div>`;
-}
-
-// ---------- join ----------
-async function renderJoin(id) {
-  closeGame();
-  app.innerHTML = `<div class="home"><div class="brand"><div class="logo">${miniBoardSVG()}</div><h1>Cribbage</h1></div><section class="panel" id="joinPanel"><p class="muted">Loading…</p></section></div>`;
-  const panel = $('#joinPanel');
-  let info;
-  try { info = await req('GET', `/api/games/${id}`); } catch (e) {
-    panel.innerHTML = `<p>${e.status === 404 ? 'That game doesn\'t exist.' : esc(e.message)}</p><button class="btn wide" id="back">Back</button>`;
-    $('#back').onclick = () => nav('/', true);
-    return;
-  }
-  if (!info.open) {
-    panel.innerHTML = `<p>This game already has two players.</p><button class="btn wide" id="back">Back</button>`;
-    $('#back').onclick = () => nav('/', true);
-    return;
-  }
-  panel.innerHTML = `
-    <p class="invite-line"><strong>${esc(info.host)}</strong> invited you to a game.</p>
-    <label class="field"><span>Your name</span><input id="name" maxlength="20" autocomplete="nickname" value="${esc(LS.name)}"></label>
-    <button class="btn primary wide" id="join">Join game</button>`;
-  $('#join').onclick = async (e) => {
-    const name = $('#name').value.trim();
-    if (!name) return toastError('Enter your name');
-    LS.name = name;
-    e.target.disabled = true;
-    try {
-      const r = await req('POST', `/api/games/${id}/join`, { name });
-      LS.addGame(r.id, r.token, r.seat);
-      openGame(r.id);
-    } catch (err) { toastError(err.message); e.target.disabled = false; }
-  };
 }
 
 // ---------- board ----------
@@ -308,7 +588,7 @@ async function sendReaction(emoji) {
   const g = G;
   if (!g) return;
   floatEmoji(emoji);
-  try { await req('POST', `/api/games/${g.id}/react`, { emoji }, g.token); } catch (e) { toastError(e.message); }
+  try { await req('POST', `/api/games/${g.id}/react`, { emoji }); } catch (e) { toastError(e.message); }
 }
 
 document.addEventListener('click', (e) => {
@@ -316,7 +596,7 @@ document.addEventListener('click', (e) => {
   if (tray && !tray.hidden && !e.target.closest('#tray')) tray.hidden = true;
 });
 
-// ---------- card backs ----------
+// ---------- card backs & table colours ----------
 const BACKS = [
   ['damask-blue', 'Damask blue'],
   ['damask-burgundy', 'Damask burgundy'],
@@ -324,12 +604,12 @@ const BACKS = [
   ['mandala-blue', 'Mandala blue'],
   ['classic', 'Classic red'],
 ];
+const FELTS = [['green', 'Green'], ['blue', 'Blue'], ['burgundy', 'Burgundy'], ['charcoal', 'Charcoal']];
 const backUrl = (name) => `url('/backs/${name}.svg?v=${VERSION}')`; // single quotes: also used inside style="" attributes
-function applyBack(name = LS.back) {
+function applyBack(name) {
   if (!BACKS.some(([n]) => n === name)) name = 'damask-blue';
   document.documentElement.style.setProperty('--back', backUrl(name));
 }
-applyBack();
 
 // ---------- game ----------
 let G = null;
@@ -341,13 +621,12 @@ function closeGame() {
   overlay.className = 'overlay';
   overlay.innerHTML = '';
   delete overlay.dataset.hand;
+  $('.pop')?.remove();
 }
 
 function openGame(id) {
-  const entry = LS.games()[id];
-  if (!entry) return renderJoin(id);
   closeGame();
-  G = { id, token: entry.token, view: null, sel: [], seenHand: new Set(), seenPile: new Set(), seenStarter: null, lastEvent: null, busy: false, scores: null };
+  G = { id, view: null, sel: [], seenHand: new Set(), seenPile: new Set(), seenStarter: null, lastEvent: null, busy: false, scores: null };
   buildShell();
   refresh();
   connect();
@@ -357,13 +636,14 @@ async function refresh() {
   const g = G;
   if (!g) return;
   try {
-    const v = await req('GET', `/api/games/${g.id}/state`, null, g.token);
+    const v = await req('GET', `/api/games/${g.id}/state`);
     if (G === g) applyView(v);
   } catch (e) {
     if (G !== g) return;
-    if (e.status === 403 || e.status === 404) {
-      app.innerHTML = `<div class="home"><section class="panel"><p>${e.status === 404 ? 'This game no longer exists.' : 'This phone isn\'t a player in this game.'}</p><button class="btn wide" id="back">Back</button></section></div>`;
-      $('#back').onclick = () => { if (e.status === 404) LS.removeGame(g.id); nav('/', true); };
+    if (e.status === 403) return renderJoin(g.id); // not in this game (yet): it's an invite
+    if (e.status === 404) {
+      app.innerHTML = `<div class="home"><section class="panel"><p>This game no longer exists.</p><button class="btn wide" id="back">Back</button></section></div>`;
+      $('#back').onclick = () => nav('/', true);
       closeGame();
     }
   }
@@ -373,20 +653,26 @@ function connect() {
   const g = G;
   if (!g) return;
   g.es?.close();
-  const es = new EventSource(`/api/games/${g.id}/stream?token=${encodeURIComponent(g.token)}`);
+  const es = new EventSource(`/api/games/${g.id}/stream`);
   g.es = es;
   es.onopen = () => setConn(true);
   es.onmessage = (e) => { if (G === g) { setConn(true); applyView(JSON.parse(e.data)); } };
   es.onerror = () => {
     if (G !== g) return;
     setConn(false);
-    if (es.readyState === EventSource.CLOSED) setTimeout(() => G === g && g.es === es && connect(), 3000);
+    if (es.readyState === EventSource.CLOSED) setTimeout(() => G === g && g.es === es && document.visibilityState === 'visible' && connect(), 3000);
   };
 }
 
-// Phones freeze background tabs; always reconnect fresh when we come back.
+// Phones freeze background tabs. Close the live connection when hidden (so the server knows
+// to send a notification instead) and reconnect fresh when we come back.
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && G) { connect(); refresh(); }
+  if (document.visibilityState === 'hidden') {
+    if (G?.es) { G.es.close(); G.es = null; }
+    return;
+  }
+  if (G) { connect(); refresh(); }
+  else if (ME && !location.pathname.startsWith('/g/')) renderHome();
 });
 addEventListener('online', () => { if (G) { connect(); refresh(); } });
 addEventListener('pageshow', (e) => { if (e.persisted && G) { connect(); refresh(); } });
@@ -403,19 +689,26 @@ function buildShell() {
       <button class="icon" id="home" aria-label="All games">‹</button>
       <div class="gcode">Game <b>${G.id}</b><span id="conn" class="conn"></span></div>
       <div class="top-r">
-        <button class="icon emoji" id="reactBtn" aria-label="Send a reaction">😊</button>
+        <button class="icon emoji" id="reactBtn" aria-label="Reactions and status">😊</button>
         <button class="icon" id="helpBtn" aria-label="Scoring guide">?</button>
         <button class="icon" id="logBtn" aria-label="Hands, plays and settings">☰</button>
       </div>
-      <div class="tray" id="tray" hidden>${REACTIONS.map((e) => `<button data-emoji="${e}">${e}</button>`).join('')}</div>
+      <div class="tray" id="tray" hidden>
+        <div class="tray-emoji">${REACTIONS.map((e) => `<button data-emoji="${e}">${e}</button>`).join('')}</div>
+        <div class="tray-status">${Object.entries(ME.statuses).map(([k, s]) => `<button data-status="${k}">${s.emoji} ${esc(s.text)}</button>`).join('')}<button data-status="">🟢 I'm back</button></div>
+      </div>
     </header>
-    <div class="player opp" id="oppRow"></div>
-    <div class="board-wrap">${boardSVG()}</div>
-    <div class="player me" id="meRow"></div>
-    <div class="table" id="table"></div>
-    <div class="status" id="status"></div>
-    <div class="hand" id="hand"></div>
-    <div class="actions" id="actions"></div>
+    <div class="col-board">
+      <div class="player opp" id="oppRow"></div>
+      <div class="board-wrap">${boardSVG()}</div>
+      <div class="player me" id="meRow"></div>
+    </div>
+    <div class="col-play">
+      <div class="table" id="table"></div>
+      <div class="status" id="status"></div>
+      <div class="hand" id="hand"></div>
+      <div class="actions" id="actions"></div>
+    </div>
   </div>`;
   $('#home').onclick = () => nav('/');
   $('#logBtn').onclick = () => openMenu('hands');
@@ -423,11 +716,12 @@ function buildShell() {
   const tray = $('#tray');
   $('#reactBtn').onclick = (e) => { e.stopPropagation(); tray.hidden = !tray.hidden; };
   tray.onclick = (e) => {
-    const b = e.target.closest('[data-emoji]');
+    const b = e.target.closest('[data-emoji],[data-status]');
     if (!b) return;
     e.stopPropagation();
     tray.hidden = true;
-    sendReaction(b.dataset.emoji);
+    if (b.dataset.emoji) sendReaction(b.dataset.emoji);
+    else setStatus(b.dataset.status || null).then(() => G?.view && render());
   };
   $('#hand').onclick = (e) => {
     const el = e.target.closest('[data-tap]');
@@ -464,7 +758,13 @@ function applyView(v) {
     }
     G.lastEvent = Math.max(G.lastEvent, maxId);
   }
-  if (prev && isMyMove(v) && !isMyMove(prev)) navigator.vibrate?.(30);
+  if (prev && isMyMove(v) && !isMyMove(prev)) { navigator.vibrate?.(30); if (v.phase === 'pegging') sfx.turn(); }
+  if (prev) {
+    const played = (x) => (x.peg ? x.peg.seq.length + x.peg.prevSeq.length * 100 : 0);
+    if (v.handNo === prev.handNo && played(v) !== played(prev)) sfx.card();
+    if (v.players.some((p, i) => p && prev.players[i] && p.score !== prev.players[i].score)) setTimeout(sfx.peg, 120);
+    if (v.phase === 'gameover' && prev.phase !== 'gameover') setTimeout(v.winner === v.me ? sfx.win : sfx.lose, 400);
+  }
 
   G.sel = G.sel.filter((c) => v.hand.includes(c));
   render();
@@ -500,11 +800,15 @@ function renderPlayer(el, v, seat) {
   const backs = !isMe && (v.phase === 'discard' || v.phase === 'pegging')
     ? `<div class="mini-backs">${'<i></i>'.repeat(p.handCount)}</div>` : '';
   const went = v.phase === 'pegging' && v.peg.passed[seat] && p.handCount > 0 ? '<span class="chip go">Go</span>' : '';
+  let presence = '';
+  if (p.cpu) presence = `<span class="chip cpu">🤖 ${LEVELS[p.cpu]}</span>`;
+  else if (p.status) presence = `<span class="chip away" title="${esc(p.status.text)}">${p.status.emoji} ${esc(p.status.text)} · ${since(p.status.since)}</span>`;
+  else if (!isMe && !p.connected && p.seen) presence = `<span class="seen">${p.online ? 'online' : `seen ${ago(p.seen)}`}</span>`;
   el.innerHTML = `
     <div class="avatar">${esc((p.name[0] || '?').toUpperCase())}</div>
     <div class="pinfo">
-      <div class="pname">${esc(p.name)}${isMe ? '' : `<span class="dot ${p.connected ? 'on' : ''}" title="${p.connected ? 'Online' : 'Away'}"></span>`}</div>
-      <div class="pmeta">${v.dealer === seat && v.phase !== 'waiting' ? '<span class="chip">Dealer</span>' : ''}${went}${v.wins[seat] ? `<span class="wins">${v.wins[seat]} ${v.wins[seat] === 1 ? 'win' : 'wins'}</span>` : ''}</div>
+      <div class="pname">${esc(p.name)}${isMe || p.cpu ? '' : `<span class="dot ${p.connected ? 'on' : ''}" title="${p.connected ? 'In this game now' : 'Not in this game'}"></span>`}</div>
+      <div class="pmeta">${v.dealer === seat && v.phase !== 'waiting' ? '<span class="chip">Dealer</span>' : ''}${went}${presence}${v.wins[seat] ? `<span class="wins">${v.wins[seat]} ${v.wins[seat] === 1 ? 'win' : 'wins'}</span>` : ''}</div>
     </div>
     ${backs}
     <div class="score${bumped ? ' bump' : ''}">${gain > 0 ? `<span class="gain">+${gain}</span>` : ''}<span class="num">${p.score}</span></div>`;
@@ -516,7 +820,7 @@ function renderTable(v) {
     t.className = 'table center';
     t.innerHTML = `<div class="invite">
       <h2>Invite your opponent</h2>
-      <p>Send them this link. The first person to open it joins the game.</p>
+      <p>Send them this link. Whoever opens it first signs in (or makes an account) and joins.</p>
       <div class="code-big">${v.id}</div>
       <div class="row"><button class="btn primary" data-act="share">Share link</button><button class="btn" data-act="copy">Copy</button></div>
     </div>`;
@@ -671,7 +975,7 @@ async function onAct(type) {
   G.busy = true;
   const g = G;
   try {
-    const nv = await req('POST', `/api/games/${g.id}/action`, body, g.token);
+    const nv = await req('POST', `/api/games/${g.id}/action`, body);
     if (G !== g) return;
     if (type === 'discard' || type === 'play') G.sel = [];
     applyView(nv);
@@ -728,11 +1032,11 @@ function renderShow(v) {
   };
 }
 
-// ---------- menu: hands, plays, scoring guide, card backs ----------
-const TABS = { hands: 'Hands', plays: 'Plays', scoring: 'Scoring', backs: 'Card backs' };
+// ---------- menu: hands, plays, stats, scoring guide, settings ----------
+const TABS = { hands: 'Hands', plays: 'Plays', stats: 'Stats', scoring: 'Scoring', settings: 'Settings' };
 
 function openMenu(tab, tabs) {
-  tabs ??= G?.view ? ['hands', 'plays', 'scoring', 'backs'] : ['scoring', 'backs'];
+  tabs ??= G?.view ? ['hands', 'plays', 'scoring', 'settings'] : ['stats', 'scoring', 'settings'];
   if (!tabs.includes(tab)) tab = tabs[0];
   overlay.dataset.hand = 'menu';
   overlay.innerHTML = `<div class="sheet menu" role="dialog" aria-label="Menu">
@@ -746,25 +1050,221 @@ function openMenu(tab, tabs) {
   const select = (t) => {
     for (const b of overlay.querySelectorAll('[data-tab]')) b.classList.toggle('on', b.dataset.tab === t);
     sheet.scrollTop = 0;
+    body.onclick = null;
+    body.onchange = null;
     if (t === 'hands') renderHandsTab(body);
     if (t === 'plays') body.innerHTML = playsHTML(G.view);
+    if (t === 'stats') renderStatsTab(body);
     if (t === 'scoring') body.innerHTML = guideHTML();
-    if (t === 'backs') renderBacksTab(body);
+    if (t === 'settings') renderSettingsTab(body);
   };
   $('nav.tabs', overlay).onclick = (e) => { const b = e.target.closest('[data-tab]'); if (b) select(b.dataset.tab); };
   select(tab);
   requestAnimationFrame(() => (overlay.className = 'overlay open'));
   const close = () => {
     overlay.className = 'overlay';
+    clearInterval(linkTimer);
     setTimeout(() => {
       if (overlay.dataset.hand !== 'menu') return;
       overlay.innerHTML = '';
       delete overlay.dataset.hand;
       if (G?.view) renderShow(G.view);
+      else if (ME && !G) renderHome(); // a new name or status shows on the home screen
     }, 300);
   };
   $('#menuDone').onclick = close;
   overlay.onclick = (e) => { if (e.target === overlay && overlay.dataset.hand === 'menu') close(); };
+}
+
+// ---------- stats ----------
+async function renderStatsTab(body) {
+  body.innerHTML = '<p class="muted center">Loading…</p>';
+  let r;
+  try { r = await req('GET', '/api/stats'); } catch (e) { body.innerHTML = `<p class="muted center">${esc(e.message)}</p>`; return; }
+  if (!$('[data-tab=stats].on', overlay)) return;
+  const { stats: s, names } = r;
+  const opps = Object.entries(s.vs).sort((a, b) => (a[0].startsWith('cpu:') - b[0].startsWith('cpu:')) || b[1].games - a[1].games);
+  const avg = (pts, n) => (n ? (pts / n).toFixed(1) : '–');
+  const pct = (v) => (v.games ? `${Math.round((100 * v.wins) / v.games)}%` : '–');
+  const streak = (v) => (v.streak > 1 ? `🔥 ${v.streak} wins in a row` : v.streak < -1 ? `${-v.streak} losses in a row` : '');
+  const bestHTML = (b, crib) => (b ? `<div class="best"><div class="mini">${sortCards(b.cards).map(chip).join('')}<span class="plus">+</span>${chip(b.starter)}</div><b>${b.pts}</b></div>` : '<p class="muted small">Not yet</p>');
+  body.innerHTML = `<div class="stats">
+    ${opps.length ? opps.map(([k, v]) => `<section class="vs-card">
+      <header><h3>vs ${esc(names[k])}</h3><span class="muted small">${v.games} game${v.games === 1 ? '' : 's'} · ${pct(v)}</span></header>
+      <div class="wl"><div><b class="me">${v.wins}</b><small>won</small></div><span class="sep">–</span><div><b class="op">${v.losses}</b><small>lost</small></div></div>
+      <table class="skunks">
+        <tr><th></th><td>You gave</td><td>You got</td></tr>
+        <tr><th>Skunks</th><td>${v.skunks}</td><td>${v.skunked}</td></tr>
+        <tr><th>Double skunks</th><td>${v.dskunks}</td><td>${v.dskunked}</td></tr>
+      </table>
+      ${streak(v) ? `<p class="streak">${streak(v)}</p>` : ''}
+    </section>`).join('') : '<p class="muted center">Finish a game and your record shows up here.</p>'}
+    <h3 class="stats-h">Your cards</h3>
+    <div class="tiles">
+      <div class="tile"><b>${avg(s.handPts, s.hands)}</b><small>Average hand</small></div>
+      <div class="tile"><b>${avg(s.cribPts, s.cribs)}</b><small>Average crib</small></div>
+      <div class="tile"><b>${avg(s.pegPts, s.hands)}</b><small>Pegging per hand</small></div>
+      <div class="tile"><b>${s.hands}</b><small>Hands counted</small></div>
+      <div class="tile"><b>${s.zeros}</b><small>Nineteens (zero)</small></div>
+      <div class="tile"><b>${s.h29}</b><small>Perfect 29s</small></div>
+    </div>
+    <div class="bests">
+      <div><h4>Best hand</h4>${bestHTML(s.best)}</div>
+      <div><h4>Best crib</h4>${bestHTML(s.bestCrib)}</div>
+    </div>
+    <p class="muted small center">Games from before accounts count their wins, hands and pegging, but not skunks.</p>
+  </div>`;
+}
+
+// ---------- settings ----------
+let linkTimer = null;
+function toggleHTML(key, label, on, note = '') {
+  return `<label class="toggle"><span>${label}${note ? `<small>${note}</small>` : ''}</span><input type="checkbox" data-pref="${key}"${on ? ' checked' : ''}><i></i></label>`;
+}
+async function renderSettingsTab(body) {
+  const p = prefs();
+  const u = ME.user;
+  body.innerHTML = `<div class="settings">
+    <h3>You</h3>
+    <label class="field"><span>Your name</span><input id="setName" maxlength="20" value="${esc(u.name)}"></label>
+    <p class="muted small">Signed in as <b>${esc(u.username)}</b></p>
+
+    <h3>Look &amp; sound</h3>
+    ${toggleHTML('big', 'Large cards', p.big, 'Bigger cards and numbers')}
+    ${toggleHTML('sound', 'Sounds', p.sound)}
+    <div class="felt-row"><span>Table</span><div class="felts">${FELTS.map(([k, l]) => `<button class="felt f-${k}${p.felt === k ? ' on' : ''}" data-felt="${k}" aria-label="${l}" title="${l}"></button>`).join('')}</div></div>
+    <h4 class="sub">Card backs</h4>
+    <div class="backs-grid">${BACKS.map(([n, title]) => `<button class="back-opt${n === p.back ? ' on' : ''}" data-back="${n}">
+      <div class="card back" style="--back:${backUrl(n)}"></div><span>${title}</span></button>`).join('')}</div>
+
+    <h3>Notifications</h3>
+    <div id="pushBox"><p class="muted small">Checking…</p></div>
+
+    <h3>Devices &amp; invites</h3>
+    <button class="btn wide" id="linkBtn">📱 Sign in another device</button>
+    <div id="linkBox"></div>
+    <button class="btn wide" id="inviteBtn">✉️ Invite someone to make an account</button>
+    <div id="inviteBox"></div>
+
+    <h3>Account</h3>
+    <details class="pw"><summary class="btn wide">Change password</summary>
+      <form id="pwForm">
+        <label class="field"><span>Current password</span><input name="current" type="password" autocomplete="current-password" required></label>
+        <label class="field"><span>New password (6+ characters)</span><input name="password" type="password" minlength="6" autocomplete="new-password" required></label>
+        <button class="btn primary wide">Save new password</button>
+      </form>
+    </details>
+    <button class="btn wide" id="othersBtn">Sign out my other devices</button>
+    <button class="btn wide danger" id="logoutBtn">Sign out</button>
+  </div>`;
+
+  const nameIn = $('#setName');
+  nameIn.onchange = async () => {
+    try { ({ user: ME.user } = await req('POST', '/api/me', { name: nameIn.value })); toast('<span>Name saved</span>'); } catch (e) { toastError(e.message); nameIn.value = ME.user.name; }
+  };
+  body.onchange = (e) => {
+    const t = e.target.closest('[data-pref]');
+    if (t) savePrefs({ [t.dataset.pref]: t.checked });
+  };
+  body.onclick = async (e) => {
+    const back = e.target.closest('[data-back]');
+    if (back) {
+      savePrefs({ back: back.dataset.back });
+      for (const x of body.querySelectorAll('.back-opt')) x.classList.toggle('on', x === back);
+    }
+    const felt = e.target.closest('[data-felt]');
+    if (felt) {
+      savePrefs({ felt: felt.dataset.felt });
+      for (const x of body.querySelectorAll('.felt')) x.classList.toggle('on', x === felt);
+    }
+  };
+  $('#pwForm').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await req('POST', '/api/auth/password', Object.fromEntries(new FormData(e.target)));
+      e.target.reset();
+      e.target.closest('details').open = false;
+      toast('<span>Password changed. Other devices were signed out.</span>');
+    } catch (err) { toastError(err.message); }
+  };
+  $('#othersBtn').onclick = async () => {
+    if (!confirm('Sign out everywhere except this device?')) return;
+    try { await req('POST', '/api/auth/signout-others', {}); toast('<span>Other devices signed out</span>'); } catch (err) { toastError(err.message); }
+  };
+  $('#logoutBtn').onclick = async () => {
+    if (!confirm('Sign out on this device?')) return;
+    await disablePush().catch(() => {});
+    await req('POST', '/api/auth/logout', {}).catch(() => {});
+    ME = null;
+    authInfo = {};
+    overlay.className = 'overlay';
+    overlay.innerHTML = '';
+    delete overlay.dataset.hand;
+    setBadge(0);
+    nav('/', true);
+  };
+  $('#linkBtn').onclick = async () => {
+    const box = $('#linkBox');
+    try {
+      const { code, expires } = await req('POST', '/api/auth/link', {});
+      const tick = () => {
+        const left = Math.max(0, Math.round((expires - Date.now()) / 1000));
+        if (!box.isConnected) return clearInterval(linkTimer);
+        box.innerHTML = left
+          ? `<div class="linkcode"><div class="code-big">${code.slice(0, 3)} ${code.slice(3)}</div><p class="muted small">On the other device, open Cribbage, choose <b>Use a code</b> and enter this. It works once, for ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} more.</p></div>`
+          : '<p class="muted small">That code expired. Tap the button for a new one.</p>';
+        if (!left) clearInterval(linkTimer);
+      };
+      clearInterval(linkTimer);
+      tick();
+      linkTimer = setInterval(tick, 1000);
+    } catch (err) { toastError(err.message); }
+  };
+  $('#inviteBtn').onclick = async () => {
+    try {
+      const { code } = await req('POST', '/api/invites', {});
+      const url = `${location.origin}/i/${code}`;
+      $('#inviteBox').innerHTML = `<div class="linkcode"><p class="muted small">Send them this link. It works once, for 14 days.</p><div class="code-big sm">${code}</div>
+        <div class="row"><button class="btn primary" id="invShare">Share link</button><button class="btn" id="invCopy">Copy</button></div></div>`;
+      const share = async (viaShare) => {
+        if (viaShare && navigator.share) { try { await navigator.share({ title: 'Cribbage', text: `${ME.user.name} invited you to play cribbage`, url }); } catch {} return; }
+        try { await navigator.clipboard.writeText(url); toast('<span>Link copied</span>'); } catch { prompt('Copy this link:', url); }
+      };
+      $('#invShare').onclick = () => share(true);
+      $('#invCopy').onclick = () => share(false);
+    } catch (err) { toastError(err.message); }
+  };
+  renderPushBox();
+}
+
+async function renderPushBox() {
+  const box = $('#pushBox');
+  if (!box) return;
+  const set = (html) => { if (box.isConnected) box.innerHTML = html; };
+  if (!pushSupported()) {
+    return set(isIOS() && !standalone()
+      ? '<p class="muted small">On iPhone and iPad, notifications only work from the Home Screen app. In Safari, tap <b>Share → Add to Home Screen</b>, open Cribbage from there, sign in, and turn them on here.</p>'
+      : '<p class="muted small">This browser can\'t do notifications.</p>');
+  }
+  if (location.protocol !== 'https:' && location.hostname !== 'localhost') return set('<p class="muted small">Notifications need the site to be on https.</p>');
+  const sub = await currentSub().catch(() => null);
+  const on = !!sub && Notification.permission === 'granted';
+  set(`${toggleHTML('push', 'Tell me when it\'s my move', on, 'On this device. Turn on for each phone or computer you use.')}
+    ${on ? '<button class="btn wide" id="pushTest">Send a test notification</button>' : ''}
+    ${Notification.permission === 'denied' ? '<p class="muted small">Notifications are blocked for this site in your browser or phone settings.</p>' : ''}`);
+  const t = box.querySelector('[data-pref=push]');
+  t.removeAttribute('data-pref'); // handled here, not as a look setting
+  t.onchange = async () => {
+    t.disabled = true;
+    try {
+      if (t.checked) { await enablePush(); toast('<span>Notifications on 🔔</span>'); } else { await disablePush(); toast('<span>Notifications off</span>'); }
+    } catch (e) { toastError(e.message); }
+    renderPushBox();
+  };
+  const test = $('#pushTest');
+  if (test) test.onclick = async () => {
+    try { await req('POST', '/api/push/test', {}); toast('<span>Sent. It should arrive in a few seconds.</span>'); } catch (e) { toastError(e.message); }
+  };
 }
 
 function playsHTML(v) {
@@ -795,7 +1295,7 @@ async function renderHandsTab(body) {
   const v = g.view;
   body.innerHTML = '<p class="muted center">Loading…</p>';
   let hands;
-  try { ({ hands } = await req('GET', `/api/games/${g.id}/history`, null, g.token)); } catch (e) {
+  try { ({ hands } = await req('GET', `/api/games/${g.id}/history`)); } catch (e) {
     body.innerHTML = `<p class="muted center">${esc(e.message)}</p>`;
     return;
   }
@@ -827,19 +1327,6 @@ async function renderHandsTab(body) {
       </div>
     </details>`;
   }).join('');
-}
-
-function renderBacksTab(body) {
-  body.innerHTML = `<p class="muted small center">The design on the backs of the cards you see. Each phone picks its own.</p>
-    <div class="backs-grid">${BACKS.map(([n, title]) => `<button class="back-opt${n === LS.back ? ' on' : ''}" data-back="${n}">
-      <div class="card back" style="--back:${backUrl(n)}"></div><span>${title}</span></button>`).join('')}</div>`;
-  body.onclick = (e) => {
-    const b = e.target.closest('[data-back]');
-    if (!b) return;
-    LS.back = b.dataset.back;
-    applyBack();
-    for (const x of body.querySelectorAll('.back-opt')) x.classList.toggle('on', x === b);
-  };
 }
 
 // ---------- scoring guide ----------
@@ -898,5 +1385,13 @@ function guideHTML() {
 }
 
 // ---------- boot ----------
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
-route();
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+  // A tapped notification asks an open window to show its game.
+  navigator.serviceWorker.addEventListener('message', (e) => { if (e.data?.type === 'open' && e.data.url) nav(e.data.url); });
+}
+applyPrefs();
+(async () => {
+  if ((await loadMe()).ok) { await claimLegacy(); refreshPush(); }
+  route();
+})();

@@ -10,7 +10,7 @@ services:
     volumes:
       - ./data:/data # saved games; must be writable by uid 1000 (sudo chown -R 1000:1000 ./data)
     # environment:
-    #   TRUST_PROXY: "true" # set this if a reverse proxy sits in front (rate limits then use the real client IP)
+    #   TRUST_PROXY: "true"   # set this behind a reverse proxy (needed for Secure cookies and real client IPs)
     # Hardening: the app only ever writes to /data.
     read_only: true
     tmpfs:

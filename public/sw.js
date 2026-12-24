@@ -62,3 +62,34 @@ self.addEventListener('fetch', (e) => {
     )
   );
 });
+
+// ---------- notifications ----------
+self.addEventListener('push', (e) => {
+  let d = {};
+  try { d = e.data?.json() ?? {}; } catch {}
+  const show = self.registration.showNotification(d.title || 'Cribbage', {
+    body: d.body || '',
+    tag: d.tag, // one notification per game: a newer one replaces the last
+    renotify: !!d.tag,
+    icon: '/icons/icon-192.png',
+    badge: '/icons/icon-192.png',
+    data: { url: d.url || '/' },
+  });
+  const badge = 'setAppBadge' in self.navigator ? (d.badge ? self.navigator.setAppBadge(d.badge) : self.navigator.clearAppBadge()) : null;
+  e.waitUntil(Promise.all([show, badge].filter(Boolean)).catch(() => {}));
+});
+
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const url = new URL(e.notification.data?.url || '/', self.location.origin).href;
+  e.waitUntil((async () => {
+    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    const win = wins.find((w) => new URL(w.url).origin === self.location.origin);
+    if (win) {
+      await win.focus();
+      win.postMessage({ type: 'open', url: new URL(url).pathname });
+      return;
+    }
+    await self.clients.openWindow(url);
+  })());
+});

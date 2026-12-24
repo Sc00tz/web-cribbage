@@ -15,11 +15,13 @@ export class GameError extends Error {
   }
 }
 
-function mkPlayer(name, token) {
-  return { name, token, score: 0, prev: 0, hand: [], kept: [], discarded: false };
+// uid: the account that owns this seat ('cpu' for the computer). token: only on games made
+// before accounts existed, so the browser that holds it can claim the seat for its account.
+function mkPlayer(name, uid = null) {
+  return { name, uid, token: null, score: 0, prev: 0, hand: [], kept: [], discarded: false };
 }
 
-export function createGame(id, name, token) {
+export function createGame(id, name, uid, opts = {}) {
   const now = Date.now();
   return {
     id,
@@ -27,7 +29,7 @@ export function createGame(id, name, token) {
     created: now,
     updated: now,
     phase: 'waiting', // waiting | discard | pegging | gameover
-    players: [mkPlayer(name, token), null],
+    players: [mkPlayer(name, uid), null],
     dealer: 0,
     handNo: 0,
     gameNo: 0,
@@ -43,15 +45,22 @@ export function createGame(id, name, token) {
     eventId: 0,
     history: [],
     heels: null,
+    ...(opts.cpu ? { cpu: opts.cpu } : {}), // computer difficulty: easy | normal | hard
   };
 }
 
-/** Which seat a player token belongs to (-1 if none). Compared in constant time. */
+/** Which seat an account plays in (-1 if none). */
+export function seatOf(g, uid) {
+  if (!g || !uid) return -1;
+  return g.players.findIndex((p) => p?.uid === uid);
+}
+
+/** Which seat a legacy browser token belongs to (-1 if none). Compared in constant time. */
 export function seatFor(g, token) {
   if (!g || typeof token !== 'string' || !token) return -1;
   const t = Buffer.from(token);
   return g.players.findIndex((p) => {
-    if (!p) return false;
+    if (!p?.token) return false;
     const pt = Buffer.from(p.token);
     return pt.length === t.length && timingSafeEqual(pt, t);
   });
@@ -62,10 +71,16 @@ function event(g, seat, text, points = 0, kind) {
   if (g.events.length > MAX_EVENTS) g.events.splice(0, g.events.length - MAX_EVENTS);
 }
 
-export function joinGame(g, name, token) {
+// Facts are what happened, for lifetime stats. The server drains them after every change.
+function fact(g, f) {
+  (g.facts ??= []).push(f);
+}
+
+export function joinGame(g, name, uid, { direct = false } = {}) {
   if (g.players[1]) throw new GameError('This game already has two players', 409);
-  g.players[1] = mkPlayer(name, token);
-  event(g, 1, 'joined the game');
+  if (uid && g.players[0].uid === uid) throw new GameError("You can't join your own game", 409);
+  g.players[1] = mkPlayer(name, uid);
+  event(g, direct ? null : 1, direct ? `${g.players[0].name} started a game with ${name}` : 'joined the game');
   let a, b;
   do [a, b] = newDeck(); while (rank(a) === rank(b));
   const dealer = rank(a) < rank(b) ? 0 : 1;
@@ -120,6 +135,7 @@ function addScore(g, seat, pts, text) {
     g.wins[seat]++;
     const loser = g.players[1 - seat].score;
     g.skunk = loser < 61 ? 2 : loser < 91 ? 1 : 0;
+    fact(g, { k: 'game', w: seat, scores: g.players.map((x) => x.score), skunk: g.skunk });
     event(g, seat, g.skunk === 2 ? 'wins with a double skunk!' : g.skunk ? 'wins with a skunk!' : 'wins the game!');
     return true;
   }
@@ -187,6 +203,7 @@ function play(g, seat, card) {
   const items = scorePegging(pg.seq.map((x) => x.card));
   const pts = items.reduce((a, i) => a + i.points, 0);
   pegLog(g, { s: seat, c: card, n: pg.count, ...(pts ? { p: pts, t: items.map((i) => i.label).join(' + ') } : {}) });
+  if (pts) fact(g, { k: 'peg', s: seat, p: pts });
   if (pts && addScore(g, seat, pts, `${items.map((i) => i.label).join(' + ')} for ${pts}`)) return;
 
   if (pg.count === 31) resetCount(g);
@@ -202,6 +219,7 @@ function advance(g) {
     if (g.players.every((p) => p.hand.length === 0)) {
       if (pg.count > 0) {
         pegLog(g, { s: pg.last, p: 1, t: 'Last card' });
+        fact(g, { k: 'peg', s: pg.last, p: 1 });
         if (addScore(g, pg.last, 1, 'Last card for 1')) return;
       }
       if (pg.seq.length) { pg.prevSeq = pg.seq; pg.seq = []; pg.count = 0; }
@@ -223,6 +241,7 @@ function advance(g) {
     }
     // Nobody can play: point for the go, then a new count.
     pegLog(g, { s: pg.last, p: 1, t: 'Go' });
+    fact(g, { k: 'peg', s: pg.last, p: 1 });
     if (addScore(g, pg.last, 1, 'Go for 1')) return;
     resetCount(g);
   }
@@ -260,6 +279,7 @@ function archive(g, parts) {
     t: Date.now(),
   });
   if (h.length > MAX_HISTORY) h.splice(0, h.length - MAX_HISTORY);
+  for (const p of parts) fact(g, { k: 'hand', s: p.seat, crib: p.crib, total: p.total, cards: p.cards, starter: g.starter, counted: p.counted !== false });
 }
 
 function show(g) {
@@ -317,7 +337,7 @@ export function view(g, seat, connected = [false, false]) {
     gameNo: g.gameNo,
     wins: g.wins,
     players: g.players.map((p, i) =>
-      p && { name: p.name, score: p.score, prev: p.prev, handCount: p.hand.length, discarded: p.discarded, connected: connected[i] }
+      p && { name: p.name, score: p.score, prev: p.prev, handCount: p.hand.length, discarded: p.discarded, connected: connected[i], ...(p.uid === 'cpu' ? { cpu: g.cpu } : {}) }
     ),
     hand: me.hand,
     kept: me.kept,

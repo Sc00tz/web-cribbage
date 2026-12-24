@@ -25,6 +25,7 @@ export class Store {
       try {
         const g = JSON.parse(fs.readFileSync(file, 'utf8'));
         if (g.phase === 'waiting' && Date.now() - g.updated > ABANDONED_MS) fs.unlinkSync(file);
+        else if (g.cpu && Date.now() - g.updated > 4 * ABANDONED_MS) fs.unlinkSync(file); // computer games idle for months
         else this.games.set(g.id, g);
       } catch (e) {
         console.error(`Skipping unreadable game file ${f}:`, e.message);
@@ -39,6 +40,11 @@ export class Store {
 
   has(id) {
     return this.games.has(id);
+  }
+
+  delete(id) {
+    this.games.delete(id);
+    try { fs.unlinkSync(path.join(this.dir, `${id}.json`)); } catch {}
   }
 
   save(g) {

@@ -90,3 +90,158 @@ test('reactions', () => {
   assert.ok(g.v > v0);
   assert.throws(() => Game.react(g, 0, '<script>'));
 });
+
+// ---------- accounts era ----------
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createECDH } from 'node:crypto';
+import * as Bot from '../server/bot.js';
+import * as Stats from '../server/stats.js';
+import { Users } from '../server/users.js';
+import { encrypt, validSubscription } from '../server/push.js';
+
+function playOut(g, chooser) {
+  let steps = 0;
+  while (g.phase !== 'gameover') {
+    assert.ok(++steps < 5000);
+    const seat = [0, 1].find((s) => Game.isMyMove(g, s));
+    const p = g.players[seat];
+    if (g.phase === 'discard') Game.applyAction(g, seat, { type: 'discard', cards: chooser.discard(p.hand, g.dealer === seat, seat) });
+    else Game.applyAction(g, seat, { type: 'play', card: chooser.play(p.hand, g.peg.count, g.peg.seq.map((x) => x.card), seat) });
+  }
+}
+
+test('computer players make legal moves at every level', () => {
+  for (const level of Object.keys(Bot.LEVELS)) {
+    for (let n = 0; n < 15; n++) {
+      const g = Game.createGame('T', 'A', 'a');
+      Game.joinGame(g, 'B', 'b');
+      playOut(g, { discard: (h, d) => Bot.chooseDiscard(h, d, level), play: (h, c, s) => Bot.choosePlay(h, c, s, level) });
+      assert.equal(g.players[g.winner].score, 121);
+    }
+  }
+});
+
+test('hard computer beats random play', () => {
+  let wins = 0;
+  for (let n = 0; n < 40; n++) {
+    const g = Game.createGame('T', 'A', 'a');
+    Game.joinGame(g, 'B', 'b');
+    playOut(g, {
+      discard: (h, d, seat) => (seat === 0 ? Bot.chooseDiscard(h, d, 'hard') : h.slice(0, 2)),
+      play: (h, c, s, seat) => (seat === 0 ? Bot.choosePlay(h, c, s, 'hard') : h.find((x) => c + value(x) <= 31)),
+    });
+    if (g.winner === 0) wins++;
+  }
+  assert.ok(wins >= 28, `hard won only ${wins}/40`);
+});
+
+function tmpUsers() {
+  return new Users(fs.mkdtempSync(path.join(os.tmpdir(), 'crib-')));
+}
+
+test('accounts: passwords, sessions, link codes, invites', async () => {
+  const users = tmpUsers();
+  const u = await users.create({ username: 'Travis', password: 'secret123', name: 'Travis' });
+  assert.equal(u.username, 'travis');
+  await assert.rejects(users.create({ username: 'travis', password: 'secret123' }), /taken/);
+  await assert.rejects(users.create({ username: 'x', password: 'secret123' }), /Usernames/);
+  await assert.rejects(users.create({ username: 'sam', password: '123' }), /6 characters/);
+  assert.equal((await users.verify('TRAVIS', 'secret123')).id, u.id);
+  await assert.rejects(users.verify('travis', 'nope'), /Wrong/);
+  await assert.rejects(users.verify('nobody', 'secret123'), /Wrong/);
+  assert.ok(!JSON.stringify(u).includes('secret123'), 'password stored hashed');
+
+  const t = users.startSession(u);
+  assert.equal(users.session(t).user.id, u.id);
+  assert.equal(users.session(`${t}x`), null);
+  assert.ok(!fs.readFileSync(users.sfile, 'utf8').includes(t), 'session tokens stored hashed');
+  const t2 = users.startSession(u);
+  users.endOtherSessions(u, t2);
+  assert.equal(users.session(t), null);
+  assert.ok(users.session(t2));
+
+  const { code } = users.newLink(u);
+  assert.match(code, /^\d{6}$/);
+  assert.equal(users.redeemLink(code).id, u.id);
+  assert.throws(() => users.redeemLink(code), /didn't work/, 'link codes are single use');
+
+  const inv = users.newInvite(u);
+  assert.ok(users.invite(inv.code.toLowerCase()));
+  users.useInvite(inv.code);
+  assert.equal(users.invite(inv.code), null);
+
+  users.update(u, { prefs: { big: 1, felt: 'blue', back: '../../etc', evil: 1 }, status: 'away' });
+  assert.equal(u.prefs.big, true);
+  assert.equal(u.prefs.felt, 'blue');
+  assert.equal(u.prefs.back, 'damask-blue', 'unknown card back ignored');
+  assert.ok(!('evil' in u.prefs));
+  assert.equal(u.status.key, 'away');
+  assert.throws(() => users.update(u, { status: 'hacked' }));
+});
+
+test('stats: skunks counted separately, hands and pegging tallied', async () => {
+  const users = tmpUsers();
+  const a = await users.create({ username: 'aaa', password: 'secret123' });
+  const b = await users.create({ username: 'bbb', password: 'secret123' });
+  let games = 0, skunks = 0;
+  for (let n = 0; n < 30; n++) {
+    const g = Game.createGame('T', 'A', a.id);
+    Game.joinGame(g, 'B', b.id);
+    let steps = 0;
+    while (g.phase !== 'gameover') {
+      assert.ok(++steps < 5000);
+      const seat = [0, 1].find((s) => Game.isMyMove(g, s));
+      const p = g.players[seat];
+      // Seat 0 plays well, seat 1 badly, so skunks happen.
+      if (g.phase === 'discard') Game.applyAction(g, seat, { type: 'discard', cards: seat === 0 ? Bot.chooseDiscard(p.hand, g.dealer === 0, 'normal') : p.hand.slice(0, 2) });
+      else Game.applyAction(g, seat, { type: 'play', card: seat === 0 ? Bot.choosePlay(p.hand, g.peg.count, g.peg.seq.map((x) => x.card), 'normal') : p.hand.find((c) => g.peg.count + value(c) <= 31) });
+      Stats.record(users, g);
+    }
+    games++;
+    if (g.skunk) skunks++;
+  }
+  const va = a.stats.vs[b.id], vb = b.stats.vs[a.id];
+  assert.equal(va.games, games);
+  assert.equal(va.wins + va.losses, games, 'a skunk is still one game');
+  assert.equal(va.wins, vb.losses);
+  assert.equal(va.skunks + va.dskunks + vb.skunks + vb.dskunks, skunks);
+  assert.equal(va.skunks, vb.skunked);
+  assert.equal(va.dskunks, vb.dskunked);
+  assert.ok(a.stats.hands > 0 && a.stats.handPts > 0 && a.stats.pegPts > 0 && a.stats.best.pts > 0);
+});
+
+test('stats: games from before accounts are counted once both seats are claimed', async () => {
+  const users = tmpUsers();
+  const a = await users.create({ username: 'aaa', password: 'secret123' });
+  const b = await users.create({ username: 'bbb', password: 'secret123' });
+  const g = Game.createGame('T', 'A', null);
+  Game.joinGame(g, 'B', null);
+  playOut(g, { discard: (h) => h.slice(0, 2), play: (h, c) => h.find((x) => c + value(x) <= 31) });
+  assert.equal(Stats.record(users, g), false);
+  g.players[0].uid = a.id;
+  Stats.record(users, g);
+  assert.equal(a.stats, null, 'not counted with one seat claimed');
+  g.players[1].uid = b.id;
+  Stats.record(users, g);
+  assert.equal(a.stats.vs[b.id].games, 1);
+  assert.equal(a.stats.hands, g.history.filter((h) => h.parts.find((p) => p.seat === 0 && !p.crib).counted).length);
+  Stats.record(users, g);
+  assert.equal(a.stats.vs[b.id].games, 1, 'not counted twice');
+});
+
+test('push: encryption matches RFC 8291, subscriptions are checked', () => {
+  const b = (s) => Buffer.from(s, 'base64url');
+  const ecdh = createECDH('prime256v1');
+  ecdh.setPrivateKey(b('yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw'));
+  const out = encrypt('When I grow up, I want to be a watermelon', b('BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4'), b('BTBZMqHH6r4Tts7J_aSIgg'), { salt: b('DGv6ra1nlYgDCS1FRnbzlw'), ecdh });
+  assert.equal(out.toString('base64url'), 'DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN');
+  const keys = { p256dh: 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4', auth: 'BTBZMqHH6r4Tts7J_aSIgg' };
+  assert.ok(validSubscription({ endpoint: 'https://web.push.apple.com/abc', keys }));
+  assert.ok(validSubscription({ endpoint: 'https://fcm.googleapis.com/fcm/send/abc', keys }));
+  assert.equal(validSubscription({ endpoint: 'http://fcm.googleapis.com/x', keys }), null, 'https only');
+  assert.equal(validSubscription({ endpoint: 'https://192.168.1.1/admin', keys }), null, 'no arbitrary hosts');
+  assert.equal(validSubscription({ endpoint: 'https://web.push.apple.com.evil.net/x', keys }), null);
+  assert.equal(validSubscription({ endpoint: 'https://web.push.apple.com/x', keys: { p256dh: 'AAAA', auth: keys.auth } }), null);
+});
